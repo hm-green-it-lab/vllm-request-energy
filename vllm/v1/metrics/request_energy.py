@@ -73,6 +73,13 @@ class SchedulerEnergyTrace:
             and not self.config.offload_config.prefetch.offload_group_size
             and self.config.model_config.runner_type == "generate"
         )
+        # Prefix caching has to be on for a prefix role to mean anything:
+        # with it off nothing is shared, so there is no builder and no warm
+        # hit, and the attribution must see an absent role rather than a
+        # zero that looks like a measured "built nothing".
+        prefix_caching = bool(
+            getattr(self.config.cache_config, "enable_prefix_caching", False)
+        )
         for rid, count in output.num_scheduled_tokens.items():
             request = scheduler.requests[rid]
             before = request.num_computed_tokens
@@ -91,6 +98,25 @@ class SchedulerEnergyTrace:
                     merged.append((left, right))
             self.ranges[rid] = merged
             phase = "mixed" if prompt and decode else "prefill" if prompt else "decode"
+            # Shared-prefix role, for builder-pays attribution. `prefill_stats`
+            # is set when the request is first scheduled and carries how many
+            # prompt tokens the prefix cache supplied; the rest of the prompt
+            # is computed here and written into the cache for later requests
+            # to reuse. So the tokens this step computes are what this owner
+            # contributes to the shared prefix, and `num_cached_tokens` is
+            # what it took from one.
+            #
+            # `num_cache_creation_tokens` is deliberately not used: it is only
+            # computed in `PrefillStats.finalize`, at request completion, and
+            # ownership has to be recorded while the step is running.
+            stats = getattr(request, "prefill_stats", None)
+            hit = int(getattr(stats, "num_cached_tokens", 0) or 0) if stats else 0
+            built = prompt if prefix_caching else 0
+            prefix_role = None
+            if prefix_caching:
+                # Building wins a mixed step: the owner is charged for the
+                # part it built, and the hit count stays for diagnostics.
+                prefix_role = "build" if built else ("hit" if hit else None)
             self.lifecycle.admit(rid, client_id=self.client_id(request))
             owners.append(
                 {
@@ -101,6 +127,9 @@ class SchedulerEnergyTrace:
                     "decode_tokens": decode,
                     "context_tokens": before + count,
                     "recompute_tokens": repeated,
+                    "prefix_role": prefix_role,
+                    "prefix_build_tokens": built if prefix_caching else None,
+                    "prefix_hit_tokens": hit if prefix_caching else None,
                     "kv_read_token_pairs": (
                         None
                         if getattr(
