@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Minimal request snapshots; hardware collection lives outside vLLM."""
 
+import itertools
 import os
 import uuid
 
@@ -53,6 +54,36 @@ class SchedulerEnergyTrace:
         if self.lifecycle:
             self.lifecycle.request(request.request_id, "release")
 
+    @staticmethod
+    def copy_owners(scheduler, output):
+        """Charge each of this step's copy-on-write block copies to its request.
+
+        A prefix-cache hit that ends inside a block shares that block's
+        leading tokens, but the request must write its own tokens after them.
+        The KV cache manager therefore gives the request a private copy of the
+        shared block (`_apply_cow`), and the worker copies the block before the
+        forward pass of the step that carries it in `kv_cache_block_copies`.
+        The copy's destination is that fresh private block, which sits in the
+        block table of exactly the request that caused it, so the request is
+        found by its block IDs.
+
+        Returns the number of block copies per request ID and whether every
+        copy was matched to a request scheduled in this step. An unmatched
+        copy is work this step does for no owner it records.
+        """
+        copies = output.kv_cache_block_copies
+        if not copies:
+            return {}, True
+        pending = {copy.dst_block_id for copy in copies}
+        counts = {}
+        for rid in output.num_scheduled_tokens:
+            block_ids = scheduler.kv_cache_manager.get_block_ids(rid)
+            matched = pending.intersection(itertools.chain.from_iterable(block_ids))
+            if matched:
+                counts[rid] = len(matched)
+                pending -= matched
+        return counts, not pending
+
     def snapshot(self, scheduler, output):
         if not self.lifecycle:
             return
@@ -80,6 +111,13 @@ class SchedulerEnergyTrace:
         prefix_caching = bool(
             getattr(self.config.cache_config, "enable_prefix_caching", False)
         )
+        # Copy-on-write only follows a prefix-cache hit, so with prefix caching
+        # off no copy can occur and the count is absent rather than zero, as
+        # for the prefix role. A copy that matches no scheduled owner would be
+        # charged to whoever shares the step, so the step is not trusted.
+        copies, copies_matched = self.copy_owners(scheduler, output)
+        copies_possible = prefix_caching or bool(output.kv_cache_block_copies)
+        supported = supported and copies_matched
         for rid, count in output.num_scheduled_tokens.items():
             request = scheduler.requests[rid]
             before = request.num_computed_tokens
@@ -142,6 +180,9 @@ class SchedulerEnergyTrace:
                     "cache_reused_tokens": (
                         before if rid not in self.ranges or not previous else None
                     ),
+                    "copy_operations": (
+                        copies.get(rid, 0) if copies_possible else None
+                    ),
                     "flops_estimate": None,
                     "read_bytes_estimate": None,
                     "write_bytes_estimate": None,
@@ -183,7 +224,17 @@ class WorkerEnergyTrace:
             from request_energy.instrumentation import sampling_owners
 
             key = self.context["execution_id"] + ":sampling"
-            owners = sampling_owners(self.context["owners"])
+            # The block copies run before the forward pass and are recorded
+            # there; carried into the sampling interval they would count twice.
+            owners = [
+                {
+                    **owner,
+                    "copy_operations": (
+                        0 if owner.get("copy_operations") is not None else None
+                    ),
+                }
+                for owner in sampling_owners(self.context["owners"])
+            ]
             self.tracer.begin(
                 key,
                 owners,
