@@ -76,6 +76,7 @@ class FakeEngine:
         output = SimpleNamespace(
             num_scheduled_tokens=scheduled,
             total_num_scheduled_tokens=sum(scheduled.values()),
+            kv_cache_block_copies=None,
             request_energy_trace=None,
         )
         self.trace.snapshot(self.scheduler, output)

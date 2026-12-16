@@ -66,6 +66,17 @@ builder is the one whose copy it reads, also after evictions and for duplicate
 copies. A builder is null for a block the tracer never saw computed. Hybrid
 models, whose KV cache groups have separate blocks, report null sources.
 
+`copy_operations` counts the KV blocks copied for an owner in a step. A
+prefix-cache hit that ends inside a block gives the request a private
+copy-on-write copy of that block, which the worker makes before the forward
+pass. The count is charged to the request whose block table holds the copy,
+recorded in the forward interval only, and null when prefix caching is off.
+A copy that matches no scheduled owner marks the step unsupported. Hits inside
+a block need fine-grained prefix lookup, which vLLM enables only for
+Mamba-hybrid models with prefix caching (Mamba cache mode "align"); all other
+models hit whole blocks and never copy. Mamba models are outside the trusted
+profile, so their steps are marked unsupported regardless.
+
 Speculative, multimodal/SSM, offloaded, distributed and pipeline-parallel
 configurations are outside the trusted initial profile. Their ownership is
 marked unsupported. Dense text, chunked prefill, prefix reuse, cancellation,
