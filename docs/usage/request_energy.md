@@ -55,6 +55,17 @@ and GPU execution durations are different quantities. FLOP and byte fields are
 null until a supported estimator supplies them; no hardware traffic counters
 are inferred from KV occupancy.
 
+`cache_reused_tokens` counts the tokens a request took from the prefix cache
+instead of computing them. It is reported in a request's first step and in the
+first step after each preemption, when the request looks its prompt up in the
+cache again; other steps carry null. `prefix_sources` names who computed those
+tokens, as `[[builder_request_id, tokens], ...]` in token order, summing to
+`cache_reused_tokens`. The tracer records, per KV block, the request that last
+computed into it; a cache hit hands a request exactly those blocks, so the
+builder is the one whose copy it reads, also after evictions and for duplicate
+copies. A builder is null for a block the tracer never saw computed. Hybrid
+models, whose KV cache groups have separate blocks, report null sources.
+
 Speculative, multimodal/SSM, offloaded, distributed and pipeline-parallel
 configurations are outside the trusted initial profile. Their ownership is
 marked unsupported. Dense text, chunked prefill, prefix reuse, cancellation,
