@@ -318,11 +318,21 @@ class WorkerEnergyTrace:
             key = self.context["execution_id"] + ":sampling"
             # The block copies run before the forward pass and are recorded
             # there; carried into the sampling interval they would count twice.
+            # The same holds for the shared-prefix build: SEAM's activity
+            # vector reads prefix_build_tokens off every owner row, so the
+            # sampling row must not carry it again.
             owners = [
                 {
                     **owner,
                     "copy_operations": (
                         0 if owner.get("copy_operations") is not None else None
+                    ),
+                    "prefix_role": None,
+                    "prefix_build_tokens": (
+                        0 if owner.get("prefix_build_tokens") is not None else None
+                    ),
+                    "prefix_hit_tokens": (
+                        0 if owner.get("prefix_hit_tokens") is not None else None
                     ),
                 }
                 for owner in sampling_owners(self.context["owners"])

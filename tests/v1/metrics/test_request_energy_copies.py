@@ -141,3 +141,46 @@ def test_sampling_interval_does_not_count_the_copy_again():
     }
     worker.begin_sample()
     assert [o["copy_operations"] for o in worker.tracer.owners] == [0, None]
+
+
+def test_sampling_interval_does_not_count_the_prefix_build_again():
+    pytest.importorskip("request_energy")
+
+    class FakeTracer:
+        def begin(self, key, owners, **kwargs):
+            self.owners = owners
+
+    worker = WorkerEnergyTrace(device=None, rank=0)
+    worker.tracer = FakeTracer()
+    worker.context = {
+        "execution_id": "s:1",
+        "supported": True,
+        "owners": [
+            {
+                "request_id": "a",
+                "phase": "prefill",
+                "prefix_role": "build",
+                "prefix_build_tokens": 16,
+                "prefix_hit_tokens": 0,
+            },
+            {
+                "request_id": "b",
+                "phase": "decode",
+                "prefix_role": "hit",
+                "prefix_build_tokens": 0,
+                "prefix_hit_tokens": 8,
+            },
+            {
+                "request_id": "c",
+                "phase": "prefill",
+                "prefix_role": None,
+                "prefix_build_tokens": None,
+                "prefix_hit_tokens": None,
+            },
+        ],
+    }
+    worker.begin_sample()
+    owners = worker.tracer.owners
+    assert [o["prefix_role"] for o in owners] == [None, None, None]
+    assert [o["prefix_build_tokens"] for o in owners] == [0, 0, None]
+    assert [o["prefix_hit_tokens"] for o in owners] == [0, 0, None]
