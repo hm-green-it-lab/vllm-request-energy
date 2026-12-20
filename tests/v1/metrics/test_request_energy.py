@@ -1,16 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prefix-cache provenance in the request-energy step trace."""
+"""Prefix-cache provenance in the request-energy step trace.
 
-from types import SimpleNamespace
+The scheduler, requests and KV-cache manager are real, built with the
+tests/v1/core/utils.py helpers, so cache lookups, eviction and preemption
+follow the engine's actual ordering. Only the llm-request-energy SDK writer
+is substituted, at its module boundary: it is an external service, which
+tests/AGENTS.md permits to mock.
+"""
 
-from vllm.v1.metrics.request_energy import SchedulerEnergyTrace
+import sys
+from types import ModuleType
+from typing import Any
+
+import pytest
+import torch
+
+from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 
 BLOCK_SIZE = 4
 
 
 class FakeLifecycle:
+    """Stand-in for the external SDK's LifecycleTracer (the JSONL writer)."""
+
+    def __init__(self, engine, tag, **kwargs):
+        pass
+
     def hold(self, execution_id):
+        pass
+
+    def release_hold(self, execution_id):
         pass
 
     def admit(self, request_id, client_id=None):
@@ -20,166 +49,453 @@ class FakeLifecycle:
         pass
 
 
-def make_config(prefix_caching=True):
-    return SimpleNamespace(
-        speculative_config=None,
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1, data_parallel_size=1),
-        model_config=SimpleNamespace(
-            is_multimodal_model=False,
-            runner_type="generate",
-            hf_text_config=SimpleNamespace(),
-        ),
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
-        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+def enable_trace(monkeypatch, tmp_path):
+    """Enable the energy trace, routed to the fake SDK writer.
+
+    The env vars are set before scheduler construction so the scheduler
+    wires its energy tracer up; the SDK module is replaced at its boundary
+    so no trace files are written.
+    """
+    monkeypatch.setenv("REQUEST_ENERGY_TRACE_DIR", str(tmp_path))
+    monkeypatch.setenv("REQUEST_ENERGY_INSTANCE_ID", "test")
+    instrumentation: Any = ModuleType("request_energy.instrumentation")
+    instrumentation.LifecycleTracer = FakeLifecycle
+    sdk: Any = ModuleType("request_energy")
+    sdk.instrumentation = instrumentation
+    monkeypatch.setitem(sys.modules, "request_energy", sdk)
+    monkeypatch.setitem(sys.modules, "request_energy.instrumentation", instrumentation)
+
+
+def make_scheduler(monkeypatch, tmp_path, **kwargs):
+    enable_trace(monkeypatch, tmp_path)
+    config = {
+        "enable_prefix_caching": True,
+        "block_size": BLOCK_SIZE,
+        "max_num_batched_tokens": 64,
+    }
+    config.update(kwargs)
+    return create_scheduler(**config)
+
+
+@pytest.fixture
+def scheduler(tmp_path, monkeypatch):
+    return make_scheduler(monkeypatch, tmp_path)
+
+
+def owners(output):
+    """The step's owner records, by request ID."""
+    trace = output.request_energy_trace
+    assert trace is not None, "energy trace produced no owner records"
+    return {o["request_id"]: o for o in trace["owners"]}
+
+
+def step_output(scheduler, output, token=1000):
+    """Model output for every request the step scheduled.
+
+    schedule() has already advanced num_computed_tokens past this step, so
+    a request whose prefill just finished samples one token; a still
+    prefilling request samples none. The default token is non-zero so
+    decode output never extends the all-zero shared prompt in the cache.
+    """
+    scheduled = [
+        r
+        for r in scheduler.requests.values()
+        if r.request_id in output.num_scheduled_tokens
+    ]
+    return ModelRunnerOutput(
+        req_ids=[r.request_id for r in scheduled],
+        req_id_to_index={r.request_id: i for i, r in enumerate(scheduled)},
+        sampled_token_ids=[
+            [token] if r.num_computed_tokens >= r.num_prompt_tokens else []
+            for r in scheduled
+        ],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=None,
     )
 
 
-class FakeEngine:
-    """A scheduler whose block tables and cache hits the test sets by hand."""
+def step(scheduler, token=1000):
+    """One scheduler step, with model output for everything it scheduled."""
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, step_output(scheduler, output, token))
+    return output
 
-    def __init__(self, prefix_caching=True, groups=1):
-        self.trace = SchedulerEnergyTrace(make_config(prefix_caching))
-        self.trace.lifecycle = FakeLifecycle()
-        self.tables = {}
-        manager = SimpleNamespace(req_to_blocks=self.tables, block_size=BLOCK_SIZE)
-        self.scheduler = SimpleNamespace(
-            requests={},
-            kv_cache_manager=SimpleNamespace(
-                coordinator=SimpleNamespace(single_type_managers=(manager,) * groups)
+
+def prefill(scheduler, request, token=1000):
+    """Add the request and run scheduler steps until its prompt is computed."""
+    scheduler.add_request(request)
+    while request.num_computed_tokens < request.num_prompt_tokens:
+        output = step(scheduler, token=token)
+        assert output.num_scheduled_tokens.get(request.request_id, 0) > 0
+    return output
+
+
+def finish(scheduler, request):
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+
+def test_a_hit_is_credited_to_the_request_that_computed_the_blocks(scheduler):
+    a, b = create_requests(
+        num_requests=2,
+        num_tokens=10,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a", "b"],
+    )
+    prefill(scheduler, a)
+
+    scheduler.add_request(b)
+    output = step(scheduler)
+    record = owners(output)[b.request_id]
+
+    # Ten prompt tokens fill two blocks and half of a third; only the two
+    # full blocks are cached, so the real lookup hits eight tokens.
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] == [[a.request_id, 8]]
+    assert record["prefix_role"] == "build"
+    assert record["prefix_build_tokens"] == 2
+    assert record["prefix_hit_tokens"] == 8
+
+
+def test_a_prefix_built_by_two_requests_lists_both_in_order(tmp_path, monkeypatch):
+    # A token budget of one block per step lets each request build exactly
+    # one block before it is finished and the next one hits it.
+    scheduler = make_scheduler(
+        monkeypatch, tmp_path, max_num_batched_tokens=BLOCK_SIZE, max_num_seqs=1
+    )
+    a, c, d = create_requests(
+        num_requests=3,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a", "c", "d"],
+    )
+
+    scheduler.add_request(a)
+    step(scheduler)  # a builds block 0
+    finish(scheduler, a)
+
+    scheduler.add_request(c)
+    step(scheduler)  # c hits block 0, builds block 1
+    finish(scheduler, c)
+
+    scheduler.add_request(d)
+    output = step(scheduler)  # d hits blocks 0 and 1
+    record = owners(output)[d.request_id]
+
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] == [[a.request_id, 4], [c.request_id, 4]]
+
+
+def test_of_two_duplicate_copies_the_hit_names_the_one_it_reads(scheduler):
+    # "a" computes an unrelated block; "b" and "c" share a prompt, so c's
+    # lookup can only match b's copy.
+    *_, a = create_requests(
+        num_requests=3, num_tokens=4, block_size=BLOCK_SIZE, req_ids=["x", "y", "a"]
+    )
+    (b,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["b"],
+    )
+    (c,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["c"],
+    )
+    prefill(scheduler, a)
+    finish(scheduler, a)
+    prefill(scheduler, b)
+    finish(scheduler, b)
+
+    scheduler.add_request(c)
+    output = step(scheduler)
+    record = owners(output)[c.request_id]
+
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] == [[b.request_id, 8]]
+
+
+def test_an_evicted_block_belongs_to_the_request_that_computed_it_again(
+    tmp_path, monkeypatch
+):
+    # Three blocks of pool (one is reserved as the null block) force real
+    # evictions: each new request evicts the least recently used cached
+    # block and computes into it.
+    scheduler = make_scheduler(monkeypatch, tmp_path, num_blocks=3)
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
+    )
+    _, p1, p2 = create_requests(
+        num_requests=3, num_tokens=4, block_size=BLOCK_SIZE, req_ids=["p0", "p1", "p2"]
+    )
+    (e,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["e"],
+    )
+    (f,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["f"],
+    )
+
+    prefill(scheduler, a)  # block A cached with a's prompt
+    finish(scheduler, a)
+    prefill(scheduler, p1)  # block B cached with p1's prompt
+    finish(scheduler, p1)
+    prefill(scheduler, p2)  # evicts A, computes into it
+    finish(scheduler, p2)
+    prefill(scheduler, e)  # misses, evicts B, recomputes a's prompt into it
+    finish(scheduler, e)
+
+    scheduler.add_request(f)
+    output = step(scheduler)
+    record = owners(output)[f.request_id]
+
+    # f's lookup reads e's copy of the block, so the hit names e, not the
+    # evicted original builder a.
+    assert record["cache_reused_tokens"] == 4
+    assert record["prefix_sources"] == [[e.request_id, 4]]
+
+
+def test_decoded_tokens_are_credited_when_they_start_a_new_block(scheduler):
+    # Sampled zeros extend the all-zero prompt, so the hitting request's
+    # prompt matches the builder's prompt plus its decode output.
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=6,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
+    )
+    (b,) = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["b"],
+    )
+    prefill(scheduler, a, token=0)  # 6 prompt tokens: block 0 full, block 1 half
+    for _ in range(6):
+        step(scheduler, token=0)  # decodes fill block 1, then block 2
+
+    # The builder really computed twelve tokens, so a twelve-token hit is a
+    # state the real cache can produce: all three blocks are full and cached.
+    scheduler.add_request(b)
+    output = step(scheduler)
+    record = owners(output)[b.request_id]
+
+    assert record["cache_reused_tokens"] == 12
+    assert record["prefix_sources"] == [[a.request_id, 12]]
+
+
+def test_a_block_the_trace_never_saw_computed_has_no_builder(tmp_path, monkeypatch):
+    # Tracing starts after the blocks were cached: the scheduler is real and
+    # constructed without the trace env, so its first steps record nothing.
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+    )
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
+    )
+    (b,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["b"],
+    )
+    prefill(scheduler, a)
+    finish(scheduler, a)
+
+    # Attach the external SDK writer late; scheduler, requests and KV-cache
+    # manager stay real.
+    scheduler._energy_trace.lifecycle = FakeLifecycle("vllm", "scheduler")
+
+    scheduler.add_request(b)
+    output = step(scheduler)
+    record = owners(output)[b.request_id]
+
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] == [[None, 8]]
+
+
+def test_only_a_requests_first_step_reuses_the_cache(scheduler):
+    (a,) = create_requests(
+        num_requests=1, num_tokens=10, block_size=BLOCK_SIZE, req_ids=["a"]
+    )
+    first = owners(prefill(scheduler, a))[a.request_id]
+    assert first["cache_reused_tokens"] == 0
+    assert first["prefix_sources"] == []
+
+    output = step(scheduler)
+    later = owners(output)[a.request_id]
+    assert later["cache_reused_tokens"] is None
+    assert later["prefix_sources"] is None
+
+
+def test_a_resumed_request_reports_the_hit_of_its_new_cache_lookup(
+    tmp_path, monkeypatch
+):
+    # A budget of two blocks per step leaves the request mid-prefill when it
+    # is preempted, so the resume performs a real second cache lookup.
+    scheduler = make_scheduler(
+        monkeypatch, tmp_path, max_num_batched_tokens=8, max_num_seqs=1
+    )
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
+    )
+    scheduler.add_request(a)
+    step(scheduler)  # computes 8 tokens; blocks 0 and 1 are cached
+    assert a.num_computed_tokens == 8
+
+    scheduler.running.remove(a)
+    scheduler._preempt_request(a, 0.0)
+    assert a.status == RequestStatus.PREEMPTED
+
+    output = step(scheduler)  # rescheduled: real lookup hits its own blocks
+    record = owners(output)[a.request_id]
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] == [[a.request_id, 8]]
+
+    later = owners(step(scheduler))[a.request_id]
+    assert later["cache_reused_tokens"] is None
+    assert later["prefix_sources"] is None
+
+
+def test_a_hit_on_a_block_computed_in_the_same_step_finds_its_builder(
+    tmp_path, monkeypatch
+):
+    # Async scheduling caches blocks optimistically at schedule time, so a
+    # request later in the same schedule() call can hit blocks another
+    # request computes in that very step.
+    scheduler = make_scheduler(monkeypatch, tmp_path, async_scheduling=True)
+    (r,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["r"],
+    )
+    (s,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["s"],
+    )
+    scheduler.add_request(r)
+    scheduler.add_request(s)
+
+    output = scheduler.schedule()
+    record = owners(output)[s.request_id]
+    assert record["prefix_sources"] == [[r.request_id, 8]]
+
+
+def test_without_prefix_caching_no_builder_is_tracked(tmp_path, monkeypatch):
+    enable_trace(monkeypatch, tmp_path)
+    scheduler = create_scheduler(
+        enable_prefix_caching=False,
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+    )
+    (a,) = create_requests(
+        num_requests=1, num_tokens=10, block_size=BLOCK_SIZE, req_ids=["a"]
+    )
+    record = owners(prefill(scheduler, a))[a.request_id]
+    assert record["prefix_role"] is None
+    assert record["prefix_build_tokens"] is None
+    assert record["prefix_hit_tokens"] is None
+    assert record["prefix_sources"] == []
+
+
+def test_hybrid_models_have_no_single_block_table_so_builders_are_unknown(
+    tmp_path, monkeypatch
+):
+    enable_trace(monkeypatch, tmp_path)
+    base = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+    )
+    vllm_config = base.vllm_config
+    kv_cache_config = KVCacheConfig(
+        num_blocks=10000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer1"],
+                FullAttentionSpec(
+                    block_size=BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
             ),
-            has_mamba_layers=False,
-            connector=None,
-            is_encoder_decoder=False,
-        )
+            KVCacheGroupSpec(
+                ["layer2"],
+                FullAttentionSpec(
+                    block_size=BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=BLOCK_SIZE,
+        log_stats=True,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
+    )
+    (b,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["b"],
+    )
+    prefill(scheduler, a)
+    finish(scheduler, a)
 
-    def admit(self, rid, blocks, hit=0, prompt=100):
-        """A request enters with `blocks`; its first `hit` tokens are cached."""
-        self.tables[rid] = [SimpleNamespace(block_id=b) for b in blocks]
-        self.scheduler.requests[rid] = SimpleNamespace(
-            request_id=rid,
-            num_prompt_tokens=prompt,
-            num_computed_tokens=hit,
-            sampling_params=None,
-            prefill_stats=None,
-        )
+    scheduler.add_request(b)
+    output = step(scheduler)
+    record = owners(output)[b.request_id]
 
-    def preempt(self, rid, blocks, hit):
-        """Preemption frees the blocks; rescheduling hits the cache anew."""
-        self.trace.release(self.scheduler.requests[rid])
-        self.admit(rid, blocks, hit)
-
-    def step(self, scheduled):
-        """Schedule {rid: tokens}; return the owners, by request ID."""
-        output = SimpleNamespace(
-            num_scheduled_tokens=scheduled,
-            total_num_scheduled_tokens=sum(scheduled.values()),
-            request_energy_trace=None,
-        )
-        self.trace.snapshot(self.scheduler, output)
-        for rid, count in scheduled.items():
-            self.scheduler.requests[rid].num_computed_tokens += count
-        return {o["request_id"]: o for o in output.request_energy_trace["owners"]}
-
-
-def test_a_hit_is_credited_to_the_request_that_computed_the_blocks():
-    engine = FakeEngine()
-    engine.admit("a", [10, 11])
-    engine.step({"a": 8})
-    engine.admit("b", [10, 11, 20], hit=8)
-    b = engine.step({"b": 4})["b"]
-    assert b["cache_reused_tokens"] == 8
-    assert b["prefix_sources"] == [["a", 8]]
-
-
-def test_a_prefix_built_by_two_requests_lists_both_in_order():
-    engine = FakeEngine()
-    engine.admit("a", [10])
-    engine.step({"a": 4})
-    engine.admit("c", [10, 11], hit=4)
-    engine.step({"c": 4})
-    engine.admit("d", [10, 11, 12], hit=8)
-    assert engine.step({"d": 4})["d"]["prefix_sources"] == [["a", 4], ["c", 4]]
-
-
-def test_an_evicted_block_belongs_to_the_request_that_computed_it_again():
-    engine = FakeEngine()
-    engine.admit("a", [10])
-    engine.step({"a": 4})
-    # Block 10 was evicted and handed to "e", which computes into it.
-    engine.admit("e", [10])
-    engine.step({"e": 4})
-    engine.admit("f", [10, 13], hit=4)
-    assert engine.step({"f": 4})["f"]["prefix_sources"] == [["e", 4]]
-
-
-def test_of_two_duplicate_copies_the_hit_names_the_one_it_reads():
-    engine = FakeEngine()
-    engine.admit("a", [10])
-    engine.admit("b", [30])
-    engine.step({"a": 4, "b": 4})
-    engine.admit("c", [30, 31], hit=4)
-    assert engine.step({"c": 4})["c"]["prefix_sources"] == [["b", 4]]
-
-
-def test_a_hit_on_a_block_computed_in_the_same_step_finds_its_builder():
-    engine = FakeEngine()
-    engine.admit("s", [40, 41], hit=4)
-    engine.admit("r", [40])
-    owners = engine.step({"s": 4, "r": 4})
-    assert owners["s"]["prefix_sources"] == [["r", 4]]
-
-
-def test_decoded_tokens_are_credited_when_they_start_a_new_block():
-    engine = FakeEngine()
-    engine.admit("a", [10, 11, 12], prompt=6)
-    engine.step({"a": 6})  # prompt fills block 10 and half of block 11
-    engine.step({"a": 1})  # stays in block 11
-    engine.step({"a": 1})
-    engine.step({"a": 1})  # position 8 starts block 12
-    engine.admit("b", [10, 11, 12, 20], hit=12)
-    assert engine.step({"b": 4})["b"]["prefix_sources"] == [["a", 12]]
-
-
-def test_a_block_the_trace_never_saw_computed_has_no_builder():
-    engine = FakeEngine()
-    engine.admit("a", [50, 51], hit=4)
-    assert engine.step({"a": 4})["a"]["prefix_sources"] == [[None, 4]]
-
-
-def test_only_a_requests_first_step_reuses_the_cache():
-    engine = FakeEngine()
-    engine.admit("a", [10, 11])
-    first = engine.step({"a": 4})["a"]
-    later = engine.step({"a": 4})["a"]
-    assert first["cache_reused_tokens"] == 0 and first["prefix_sources"] == []
-    assert later["cache_reused_tokens"] is None and later["prefix_sources"] is None
-
-
-def test_a_resumed_request_reports_the_hit_of_its_new_cache_lookup():
-    engine = FakeEngine()
-    engine.admit("a", [10, 11, 12])
-    engine.step({"a": 8})
-    # Preempted; on rescheduling its own first block is still cached.
-    engine.preempt("a", [10, 21, 22], hit=4)
-    resumed = engine.step({"a": 8})["a"]
-    assert resumed["cache_reused_tokens"] == 4
-    assert resumed["prefix_sources"] == [["a", 4]]
-    assert resumed["recompute_tokens"] == 4
-    assert engine.step({"a": 1})["a"]["cache_reused_tokens"] is None
-
-
-def test_without_prefix_caching_no_builder_is_tracked():
-    engine = FakeEngine(prefix_caching=False)
-    engine.admit("a", [10])
-    assert engine.step({"a": 4})["a"]["prefix_sources"] == []
-    assert engine.trace.builders == {}
-
-
-def test_hybrid_models_have_no_single_block_table_so_builders_are_unknown():
-    engine = FakeEngine(groups=2)
-    engine.admit("a", [10, 11], hit=4)
-    a = engine.step({"a": 4})["a"]
-    assert a["cache_reused_tokens"] == 4 and a["prefix_sources"] is None
+    # Two KV-cache groups mean no single block table, so the hit is reported
+    # but its builders cannot be named.
+    assert record["cache_reused_tokens"] == 8
+    assert record["prefix_sources"] is None
