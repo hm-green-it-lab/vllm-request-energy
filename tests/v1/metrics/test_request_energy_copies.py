@@ -48,7 +48,7 @@ def make_scheduler(blocks):
     """`blocks` maps request ID to its block IDs in one KV cache group."""
     manager = SimpleNamespace(
         req_to_blocks={
-            rid: [SimpleNamespace(block_id=b) for b in ids]
+            rid: [SimpleNamespace(block_id=b, is_null=False) for b in ids]
             for rid, ids in blocks.items()
         },
         block_size=16,
