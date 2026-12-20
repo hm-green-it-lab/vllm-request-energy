@@ -203,7 +203,7 @@ class SchedulerEnergyTrace:
             self.resumed.discard(rid)
             reused = before if not previous or resumed else None
             sources = None
-            if reused == 0:
+            if reused == 0 and not prefix_caching:
                 sources = []
             elif reused is not None and tables is not None:
                 sources = self.prefix_sources(tables.get(rid, ()), block_size, reused)
