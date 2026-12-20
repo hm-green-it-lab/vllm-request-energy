@@ -89,6 +89,12 @@ def owners(output):
     return {o["request_id"]: o for o in trace["owners"]}
 
 
+def block_table(scheduler, request_id):
+    """The request's real block table, read where the tracer reads it."""
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    return manager.req_to_blocks.get(request_id, [])
+
+
 def step_output(scheduler, output, token=1000):
     """Model output for every request the step scheduled.
 
@@ -189,36 +195,61 @@ def test_a_prefix_built_by_two_requests_lists_both_in_order(tmp_path, monkeypatc
 
 
 def test_of_two_duplicate_copies_the_hit_names_the_one_it_reads(scheduler):
-    # "a" computes an unrelated block; "b" and "c" share a prompt, so c's
-    # lookup can only match b's copy.
-    *_, a = create_requests(
-        num_requests=3, num_tokens=4, block_size=BLOCK_SIZE, req_ids=["x", "y", "a"]
+    # Prompt logprobs forbid a cache hit, so "b" recomputes "a"'s cached
+    # prompt into a fresh block: two blocks with equal content hashes but
+    # different IDs exist, built by different requests. The tracer keys
+    # builders by block ID, so the hit must name the builder of the block
+    # actually returned; a tracer keyed by content hash would collapse both
+    # copies into one entry and could name the wrong builder.
+    (a,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["a"],
     )
     (b,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        req_ids=["b"],
+        prompt_logprobs=BLOCK_SIZE,
+    )
+    (c,) = create_requests(
         num_requests=1,
         num_tokens=8,
         same_prompt=True,
         block_size=BLOCK_SIZE,
-        req_ids=["b"],
-    )
-    (c,) = create_requests(
-        num_requests=1,
-        num_tokens=12,
-        same_prompt=True,
-        block_size=BLOCK_SIZE,
         req_ids=["c"],
     )
+
     prefill(scheduler, a)
+    a_block = block_table(scheduler, a.request_id)[0]
     finish(scheduler, a)
-    prefill(scheduler, b)
+
+    scheduler.add_request(b)
+    output_b = step(scheduler)
+    b_block = block_table(scheduler, b.request_id)[0]
+    # The logprobs request recomputed the cached content instead of hitting it.
+    assert owners(output_b)[b.request_id]["cache_reused_tokens"] == 0
     finish(scheduler, b)
+
+    # Two blocks with equal hashes but different IDs and different builders.
+    assert a_block.block_hash == b_block.block_hash
+    assert a_block.block_id != b_block.block_id
 
     scheduler.add_request(c)
     output = step(scheduler)
     record = owners(output)[c.request_id]
+    returned = block_table(scheduler, c.request_id)[0]
 
-    assert record["cache_reused_tokens"] == 8
-    assert record["prefix_sources"] == [[b.request_id, 8]]
+    # The hit names the builder of the block actually returned, whichever
+    # copy the cache handed out.
+    builders = {a_block.block_id: a.request_id, b_block.block_id: b.request_id}
+    assert returned.block_id in builders
+    assert record["cache_reused_tokens"] == BLOCK_SIZE
+    assert record["prefix_sources"] == [[builders[returned.block_id], BLOCK_SIZE]]
 
 
 def test_an_evicted_block_belongs_to_the_request_that_computed_it_again(
