@@ -91,7 +91,8 @@ class SchedulerEnergyTrace:
         # one block in `block_size` steps instead of one in every step.
         last = min(len(blocks), -(-end // block_size))
         for index in range(-(-start // block_size), last):
-            self.builders[blocks[index].block_id] = builder
+            if not blocks[index].is_null:
+                self.builders[blocks[index].block_id] = builder
 
     def prefix_sources(self, blocks, block_size, reused):
         """Builders of the first `reused` tokens, as [[builder, tokens], ...].
