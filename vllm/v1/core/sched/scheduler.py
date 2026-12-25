@@ -3331,6 +3331,10 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        try:
+            self._energy_trace.close()
+        except Exception:
+            logger.exception("Energy trace did not close cleanly")
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

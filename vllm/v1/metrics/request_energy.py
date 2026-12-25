@@ -35,6 +35,11 @@ class SchedulerEnergyTrace:
             self.lifecycle = _sdk().LifecycleTracer("vllm", "scheduler")
         self.session = uuid.uuid4().hex
 
+    def close(self):
+        if self.lifecycle is not None:
+            self.lifecycle.close()
+            self.lifecycle = None
+
     @staticmethod
     def client_id(request):
         params = request.sampling_params
@@ -298,6 +303,11 @@ class WorkerEnergyTrace:
         self.context = None
         if os.environ.get("REQUEST_ENERGY_TRACE_DIR"):
             self.tracer = _sdk().CudaStepTracer("vllm", f"worker-{rank}", device=device)
+
+    def close(self):
+        if self.tracer is not None:
+            self.tracer.close()
+            self.tracer = None
 
     def begin_forward(self, output):
         self.context = getattr(output, "request_energy_trace", None)
