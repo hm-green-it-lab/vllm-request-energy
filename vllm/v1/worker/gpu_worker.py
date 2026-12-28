@@ -1665,6 +1665,11 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        if (trace := getattr(self, "_energy_trace", None)) is not None:
+            try:
+                trace.close()
+            except Exception:
+                logger.exception("Energy trace did not close cleanly")
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
